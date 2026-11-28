@@ -289,10 +289,17 @@
 - ローカルのテストは、7章のテストコマンドの形で実行する。
   - -f docker-compose.yml：Git管理外のdocker-compose.override.yml（Googleの認証情報をマウントする）を読み込まない
   - -e GROQ_API_KEY=：GroqのAPIキーを空にする
-  - http_proxy・https_proxyを到達しない127.0.0.1:9に向け、no_proxyでテストDB（db）とローカルだけを除外する：Net::HTTP・Faradayからの外部へのHTTPS通信を接続拒否にする
-- APIキーを空にするだけで外部通信が完全に遮断されるとは判断しない。プロキシの設定もHTTPクライアント以外の通信は防げないため、外部サービスはテストでstubする。
-- テスト環境の確認は、値を表示せず真偽値だけで行う（RAILS_ENVがtest、接続先がdbのapp_test、DATABASE_URLなし、GROQ_API_KEYが空、Googleの認証情報なし、Active StorageがDisk）。
+  - http_proxy・https_proxyを到達しない127.0.0.1:9に向け、no_proxyでテストDB（db）とローカルだけを除外する：プロキシの設定に従うHTTPクライアント（Net::HTTP・Faraday）からの外部への通信を、到達しないプロキシへ向ける
+- APIキーを空にするだけで外部通信が完全に遮断されるとは判断しない。プロキシの設定は完全なネットワークの遮断ではなく、プロキシの設定に従わない通信（ソケットの直接の利用、プロキシを無視するライブラリ、HTTP以外の通信など）は防げない。そのため、外部サービスはテストでstubする。
+- テストの実行前に、テスト環境を値を表示せず真偽値だけで確認する：RAILS_ENVがtest、接続先がdbのapp_test、接続設定にurlがない、DATABASE_URLなし、GROQ_API_KEYが空、Googleの認証情報（GOOGLE_APPLICATION_CREDENTIALSとADCのファイル）なし、Active StorageがDisk、http_proxy・https_proxyの設定値が127.0.0.1:9、対象の外部APIホスト（Groq・Google Text-to-Speech・Google OAuth・GCS）のプロキシの解決先が127.0.0.1:9、ローカルDB（db）がプロキシを経由しない。
+- プロキシの解決先の確認は、実際の通信をせずに計算だけで行う（例：URI#find_proxy）。外部APIへの実際の通信で確かめない。
 - 外部通信を防げることを確認できないテストは実行せず、安全な実行方法を報告する。
+### git addの制限の限界
+- 権限の規則で、git add .・-A・--all、末尾に/があるディレクトリの指定、機密ファイル・バックアップの指定を拒否するが、末尾に/のないディレクトリの指定（例：git add app）やシェルのglob（例：git add *）は規則では見分けられない。
+- そのため、ステージングは必ずファイルを1つずつ明示して行い、ステージング後にgit diff --cached --name-onlyとgit diff --cached --statで、対象のファイルだけが含まれていることを確認する。想定外のファイルが含まれていたら停止する。
+### ローカルDBマイグレーション
+- 承認範囲内のローカルDBマイグレーションは段階2の作業だが、db:migrateはaskの規則のため、作業として承認済みでも実行のたびにツールの確認が必要である。
+- 実行の前に、接続先がローカルのDocker Composeのdbであることを真偽値で確認する（RAILS_ENVがproductionでない、DATABASE_URLなし、接続先のホストがdb）。本番DBへの接続の可能性が少しでもある場合は実行せずに停止する。
 ### GitHubリポジトリの使い分け
 - Issueの操作は -R b2bananaman-pixel/smile_coach、PR・CIの操作は -R b2bananaman-pixel/SmileCoach-Projects を必ず明示する。
 - 報告では、Issue・PRの番号をリポジトリ名付きで記載する（例：smile_coach#91、SmileCoach-Projects#138）。
