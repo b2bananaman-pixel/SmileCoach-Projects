@@ -210,6 +210,19 @@
   - 本番で省略：期限切れの拒否・同時登録・権限パラメータ・トークンのログ出力は自動テストで確認。退会後の同じメールアドレスへの再招待とAIロープレ履歴を持つユーザーの退会は、ローカルの一時テストで確認（コミットしていない）
   - 既存の制約：招待リンクのURLはブラウザ履歴・外部（エッジ）アクセスログ・共有に使ったLINEやメールに残る可能性があり、リンクを知った第三者が先に登録できるリスクもある（1回限り・7日・取り消しで影響を抑える）
   - 今後の課題：b2bananaman-pixel/smile_coach#91 退会機能の安全性向上と日本語表示の改善（通常録画履歴があるユーザーの退会で外部キー制約違反の500、退会後の録音・録画ファイルの削除保証、退会の回帰テスト、退会完了メッセージのTranslation missing、退会ボタン・確認ダイアログの日本語化）
+- b2bananaman-pixel/smile_coach#93 StorageOrphanCheckServiceTestの並列実行時に発生するNameErrorを修正する（記録作成時点ではOPEN、受け入れ条件12項目のうち11項目達成。残る1項目の完了記録・Issueのクローズ・ブランチの整理は、この記録のPRのマージ後に実施予定）
+  - PR：b2bananaman-pixel/SmileCoach-Projects#140、マージコミット f9e566b8fadcce28cd76bbff27ad71a7eead49b6
+  - 発見：b2bananaman-pixel/smile_coach#92の品質確認中に、seed 60424の全テスト（8プロセスの並列実行）でActiveStorage::Service::DiskServiceのNameErrorが3件発生（762 runs、6195 assertions、0 failures、3 errors、0 skips）。同じseedで再現し、対象ファイルの単独実行は2回とも成功
+  - 原因（Active Storage 7.2.3.2のGemのソースからの判断）：DiskServiceをrequireするのはConfigurator#resolve（configurator.rb:30）だけで、ActiveStorage::Blobのon_load（engine.rb:143-158）から呼ばれる。テストのsetupが、Blobに触れる前に明示的なrequireなしでDiskServiceを直接参照していた
+  - CI：config.eager_load = ENV["CI"].present?で起動時にクラスが読み込まれるため、発生しにくいと考えられる（推定）。これまでのCIでは発生していない
+  - 未確定：並列実行のときに一部のプロセスでだけ読み込みが抜ける詳しい条件。修正は、この条件によらず定数を確実に読み込む形
+  - 実装：test/services/storage_orphan_check_service_test.rbにrequire "active_storage/service/disk_service"を1行追加（1ファイル、1行追加・0行削除）。既存のテスト内容・アプリケーションコード・CI設定・DBは変更なし。#92とは独立したブランチ（fix/issue-93-storage-orphan-check-test-require）・PRで実施
+  - 安全確認：テスト前に、外部API通信を防ぐ環境の確認16項目がすべてtrue（docker compose -f docker-compose.yml、GROQ_API_KEYを空、到達しないプロキシ、テストDB・Active Storage Disk）
+  - テスト：単独実行3 runs、17 assertions。seed 60424の全テスト762 runs、6212 assertions。通常の全テスト（seed 16167）762 runs、6212 assertions。いずれも0 failures、0 errors、0 skips
+  - RuboCop：151ファイル・違反0件、Brakeman：警告0件（EOLRuby・EOLRailsは除外）、importmap audit：脆弱性なし、Zeitwerk：正常、npm audit：脆弱性0件。PR CI（run 46164706812）・main CI（run 46213660783、lint・scan_js・scan_ruby・test）全4ジョブ成功
+  - マージ：POがmainのブランチ保護（PR必須・承認数0、必須CI4項目、マージ前の最新化必須、管理者にも適用、force push・削除の禁止）を設定し、GETで設定を確認したうえで、--match-head-commitでマージ（--adminは使用していない）
+  - 本番：2026-11-29にPOがRenderでf9e566bのDeploy live（11:01 JST）、Dockerビルド・CSSビルド・アセットのプリコンパイルの成功、Rails 7.2.3.2・Ruby 3.4.13・Puma 8.0.2（ワーカー2個）の起動、ログにdb:prepare・マイグレーション関連・起動のエラーがないこと、トップ画面と/upのHTTP 200を確認。Claude Codeも外部からのGETで/upの200を確認
+  - 注記：db:prepare自体の実行結果はログに明示されておらず、本番DBの全データが不変であることは確認していない（マイグレーションはない）。#92の実装前の保護対象SHA256一覧が失われたため、再記録した基準（3190個、バックアップ14個を含む）で照合した。テスト時の外部通信の防止はプロキシ設定などの組み合わせで、完全なネットワークの遮断ではない
 ## 10. 完了報告
 - 変更したファイルと変更内容を報告する。
 - 実行したテストコマンドと結果を報告する。
