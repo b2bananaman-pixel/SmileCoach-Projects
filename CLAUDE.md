@@ -329,6 +329,22 @@
 - RuboCopの品質確認はオプションなしの `bin/rubocop` で行う（allow）。ファイル指定や自動修正（-a・-A・-x など）・設定の生成を伴う実行はaskとし、自動修正は承認範囲で必要な場合だけ行う。
 - 強制Push・ブランチの強制削除・git reset --hard・ボリュームの削除などの恒久的な禁止事項は、オプションの書き方（短いオプションのまとめ書き・位置・略記）や bash -c・git -C などで規則をすり抜ける場合があるため、規則の判定にかかわらず実行しない。
 - ghのコマンドは、`gh pr view -R b2bananaman-pixel/SmileCoach-Projects <番号>`・`gh issue view -R b2bananaman-pixel/smile_coach <番号>` のように、-R を操作名の直後に書く（allowの規則と一致する標準の書き方）。
+### 安全なコマンドの実行の仕方（b2bananaman-pixel/smile_coach#94）
+- 許可済みの読み取り・定型のコマンド（git・gh・テスト・静的解析）は、標準の書き方で1つずつ単独で実行する。パイプでの加工、`2>&1` などのリダイレクト、`$(...)`、ヒアドキュメント、`;`・`&&`・`for` でのつなぎ、python3との組み合わせは使わない。ghの結果の加工は `--json`・`--jq` で行う。
+- ファイルの読み取りはRead・Grep、一時ファイルの作成はWriteの道具を使う。長い本文はWriteで一時フォルダに書き、`--body-file` で渡す。
+- コミットメッセージは `git commit -m "<件名>" -m "Co-Authored-By: ..."` の形にし、ヒアドキュメントや `-F` は使わない。
+- 対象リポジトリは `-R` で文字どおりに書く。URLの引数・変数・環境変数（GH_REPO など）でリポジトリを指定しない。
+- 複数の処理が必要な検証は、内容を示したスクリプトをWriteで作り、`bash -n` で確認してから1つのコマンドで実行する。スクリプト化を権限の判定の迂回に使わない。
+### 安全性フックと専用スクリプト（b2bananaman-pixel/smile_coach#94）
+- `.claude/hooks/guard_bash.py`：BashのPreToolUseフック。返すのは確認（ask）か停止（終了コード2）だけで、allowは返さない。設定のdeny・ask・allowを一次の防御とし、フックは多層防御の1つとして扱う。
+  - 停止：main上のcommit・merge・rebase・cherry-pick・revert・am・push、mainへのPush、強制・ミラー・全ブランチのPush、機密ファイル・バックアップを含むcommit・add、origin/mainと内容が違う専用スクリプトの実行、入力の解析の失敗、Gitの状態を取得できないときの書き込み
+  - 確認：Issueはsmile_coach・PR/CIはSmileCoach-Projectsと完全に一致しないリポジトリの指定、重複指定、URL、変数・置換・ヒアドキュメント、GH_REPO・GH_HOST・GIT_*などの前置き、ラッパー経由、プロジェクトの外、通常と違うPush（現在のブランチ以外・許可外の接頭辞・追加オプション・コロン・削除）、Push先の変更（pushurl・insteadOf）、git config・git remoteの変更、参照の直接変更、設定・フック・専用スクリプト・.git内のファイルへの書き込み
+- `bin/claude-check`：引数は `main-protection`（mainのブランチ保護をGETで取得し決まった項目だけ表示）・`production-up`（本番の/upにGETを1回、リダイレクトしない、本文を表示しない）・`git-remote`（originのURLが想定どおりかを真偽値で表示）のどれか1つだけ。対象は固定で、プロキシ・GH_REPO・GH_HOSTなどの環境変数を使わない。
+- `bin/claude-record`：`save`（自分の一時フォルダ内の決まった拡張子のテキストを、`~/.local/state/smilecoach-verification/issue-<番号>/records/` に新規保存）・`baseline`・`verify`（保護対象のSHA-256の基準の作成と照合）。フォルダ700・ファイル600、上書き・削除なし、シンボリックリンクをたどらない、秘密の値に見える内容は保存しない。
+- テスト：`python3 -I -B -m unittest discover -s test/claude`（ダミーの入力・一時的なリポジトリ・ローカルのダミーサーバーだけを使う）。CIではlintジョブで実行する。
+- 登録（PR 2で実施予定）：origin/mainのフックを `python3 -I -c` で実行し、取得できない・空・異常終了のときは終了コード2にする。あわせて `timeout` と `onFailure: "block"` を設定する。公式の仕様では、onFailure（v2.1.295以降）を指定しないと、時間切れ・0と2以外の終了コード・起動の失敗でもツールの実行は続く。実際の動作は登録後に確認して記録する。
+- フックの不具合で正常な操作が止まった場合、Claude Codeはフックを無効にせず、作業を止めてPOに報告する。復旧はPOの個別承認のもとで最小限に行い、復旧後はフックを有効に戻して新しいセッションで確認する。
+- 限界：フックと権限規則はどちらもコマンド文字列の照合で、完全な防御ではない。disableAllHooks・フックが読み込まれないときはフックの保護がなくなる（設定のask・denyは残る）。origin/mainを基準にする確認は、ローカルの参照の書き換え（git update-refなど。確認の対象）までは防げない。専用スクリプトの一致の確認から実行までの間の書き換えは防げないため、Edit・Bashによる書き換えは確認の対象にする。
 ### ローカルDBマイグレーション
 - 承認範囲内のローカルDBマイグレーションは段階2の作業だが、db:migrateはaskの規則のため、作業として承認済みでも実行のたびにツールの確認が必要である。
 - 実行の前に、接続先がローカルのDocker Composeのdbであることを真偽値で確認する（RAILS_ENVがproductionでない、DATABASE_URLなし、接続先のホストがdb）。本番DBへの接続の可能性が少しでもある場合は実行せずに停止する。

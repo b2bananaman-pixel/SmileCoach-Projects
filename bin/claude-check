@@ -1,0 +1,155 @@
+#!/usr/bin/python3 -I
+"""SmileCoach の決まった読み取り確認だけを行う専用スクリプト（smile_coach#94）。
+
+使い方（引数は次のどれか1つだけ。ほかの引数・追加の引数は拒否する）
+  bin/claude-check main-protection   main のブランチ保護を GET で取得し、決まった項目だけを表示
+  bin/claude-check production-up     本番の /up に GET を1回送り、HTTP ステータスだけを表示
+  bin/claude-check git-remote        origin の URL が想定どおりかを真偽値だけで表示（URL は表示しない）
+
+- 対象リポジトリ・エンドポイント・URL は固定。環境変数のプロキシ・GH_REPO・GH_HOST などは使わない。
+- 認証情報・レスポンス本文は表示しない。
+"""
+
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+CODE_REPO = "b2bananaman-pixel/SmileCoach-Projects"
+PROTECTION_ENDPOINT = "repos/b2bananaman-pixel/SmileCoach-Projects/branches/main/protection"
+PRODUCTION_UP_URL = "https://smilecoach-projects.onrender.com/up"
+ORIGIN_URL = "https://github.com/b2bananaman-pixel/SmileCoach-Projects.git"
+GH_BIN = "/usr/bin/gh"
+GIT_BIN = "/usr/bin/git"
+HTTP_TIMEOUT = 15
+GH_TIMEOUT = 30
+CHECKS = ("main-protection", "production-up", "git-remote")
+DROP_ENV_PREFIXES = ("GH_REPO", "GH_HOST", "GH_ENTERPRISE", "GH_CONFIG_DIR", "GH_DEBUG", "GIT_", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "LD_", "PYTHON")
+
+
+class CheckError(Exception):
+    pass
+
+
+def project_root():
+    here = os.path.abspath(__file__)
+    if os.path.islink(here):
+        raise CheckError("script path is a symlink")
+    return os.path.dirname(os.path.dirname(here))
+
+
+def child_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith(DROP_ENV_PREFIXES)}
+    env["PATH"] = "/usr/bin:/bin"
+    env["LC_ALL"] = "C"
+    env["GH_PROMPT_DISABLED"] = "1"
+    env["GH_NO_UPDATE_NOTIFIER"] = "1"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def run(cmd, timeout):
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=child_env(), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise CheckError("command failed to run: %s" % type(e).__name__)
+    return p.returncode, p.stdout
+
+
+def summarize_protection(data):
+    def enabled(key):
+        v = data.get(key)
+        return bool(v.get("enabled")) if isinstance(v, dict) else None
+
+    checks = data.get("required_status_checks") or {}
+    reviews = data.get("required_pull_request_reviews") or {}
+    return [
+        "checks=%s" % ",".join(sorted(checks.get("contexts") or [])),
+        "strict=%s" % checks.get("strict"),
+        "required_reviews=%s" % reviews.get("required_approving_review_count"),
+        "enforce_admins=%s" % enabled("enforce_admins"),
+        "allow_force_pushes=%s" % enabled("allow_force_pushes"),
+        "allow_deletions=%s" % enabled("allow_deletions"),
+    ]
+
+
+def main_protection(runner=run):
+    code, out = runner([GH_BIN, "api", "--method", "GET", PROTECTION_ENDPOINT], GH_TIMEOUT)
+    if code != 0:
+        raise CheckError("gh api returned non-zero")
+    try:
+        data = json.loads(out.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise CheckError("unexpected response")
+    if not isinstance(data, dict):
+        raise CheckError("unexpected response")
+    return summarize_protection(data)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise CheckError("redirect is not allowed (status %d)" % code)
+
+
+def production_up(url=PRODUCTION_UP_URL, opener=None, context=None):
+    if opener is None:
+        handlers = [urllib.request.ProxyHandler({}), _NoRedirect()]
+        if context is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=context))
+        opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(url, method="GET", headers={"User-Agent": "smilecoach-claude-check"})
+    try:
+        with opener.open(req, timeout=HTTP_TIMEOUT) as resp:
+            status = resp.status
+    except urllib.error.HTTPError as e:
+        status = e.code
+    except CheckError:
+        raise
+    except (urllib.error.URLError, OSError) as e:
+        raise CheckError("request failed: %s" % type(e).__name__)
+    if status != 200:
+        raise CheckError("status=%d" % status)
+    return ["status=%d" % status]
+
+
+def git_remote(runner=run, root=None):
+    root = root or project_root()
+    base = [GIT_BIN, "-c", "core.fsmonitor=false", "-C", root, "config"]
+    c1, url = runner(base + ["--get", "remote.origin.url"], 10)
+    c2, _ = runner(base + ["--get", "remote.origin.pushurl"], 10)
+    c3, inst = runner(base + ["--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$"], 10)
+    url_ok = c1 == 0 and url.decode("utf-8", "replace").strip() == ORIGIN_URL
+    lines = [
+        "origin_url_expected=%s" % url_ok,
+        "pushurl_set=%s" % (c2 == 0),
+        "insteadof_set=%s" % (c3 == 0 and bool(inst.strip())),
+    ]
+    if not url_ok or c2 == 0 or (c3 == 0 and inst.strip()):
+        raise CheckError("; ".join(lines))
+    return lines
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in CHECKS:
+        sys.stderr.write("usage: bin/claude-check {%s}\n" % "|".join(CHECKS))
+        return 64
+    name = argv[1]
+    try:
+        if name == "main-protection":
+            lines = main_protection()
+        elif name == "production-up":
+            lines = production_up()
+        else:
+            lines = git_remote()
+    except CheckError as e:
+        sys.stdout.write("check=%s result=FAIL %s\n" % (name, e))
+        return 1
+    sys.stdout.write("check=%s %s result=PASS\n" % (name, " ".join(lines)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
