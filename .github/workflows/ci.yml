@@ -54,6 +54,9 @@ jobs:
       - name: Lint code for consistent style
         run: bin/rubocop -f github
 
+      - name: Test Claude Code guard hook and dedicated scripts
+        run: python3 -I -B -m unittest discover -s test/claude -v
+
   test:
     runs-on: ubuntu-24.04
 

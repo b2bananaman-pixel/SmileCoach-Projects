@@ -1,0 +1,363 @@
+#!/usr/bin/python3 -I
+"""SmileCoach の検証記録の専用スクリプト（smile_coach#94）。
+
+使い方
+  bin/claude-record save <Issue番号> <記録名> <元ファイル>
+      セッションの一時フォルダの中のテキストファイルを、検証記録として新規保存する
+  bin/claude-record baseline <Issue番号> <基準名>
+      保護対象（未追跡ファイル・既存の worktree の全ファイル・ignore 対象の機密ファイル）の
+      SHA-256 の基準を新規作成する（中身は表示しない）
+  bin/claude-record verify <Issue番号> <基準名>
+      基準と現在の状態を照合し、件数と PASS / FAIL だけを表示する
+
+安全性
+- 保存先は <ホーム>/.local/state/smilecoach-verification/issue-<番号>/ に固定（HOME 環境変数は使わない）。
+- フォルダ 700・ファイル 600。新規作成だけで、上書き・削除はしない。途中で失敗した記録は正式な名前にしない。
+- 記録先の各階層はシンボリックリンクをたどらずに開く（O_NOFOLLOW・dir_fd）。
+- save の元ファイルは、自分が所有する一時フォルダ（/tmp/claude-<uid>/）の中の通常ファイルで、
+  決まった拡張子のテキストだけ。秘密の値に見える内容は拒否する（パターンの検出だけには頼らず、種類も限定する）。
+- 任意のコマンドは実行しない（使うのは固定の git の読み取りだけ）。
+"""
+
+import hashlib
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+
+STATE_PARTS = (".local", "state", "smilecoach-verification")
+ISSUE_RE = re.compile(r"^[1-9][0-9]{0,4}$")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+RECORD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}\.(md|txt|tsv|json|sha256)$")
+MAX_BYTES = 1024 * 1024
+GIT_BIN = "/usr/bin/git"
+IGNORED_PROTECTED = (".env", "docker-compose.override.yml", "config/master.key")
+WORKTREES_DIR = ".claude/worktrees"
+SECRET_RE = re.compile(
+    r"(gsk_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|\"private_key\"\s*:|postgres(ql)?://[^\s:/]+:[^\s@/]+@"
+    r"|(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*['\"]?[A-Za-z0-9/+_.-]{12,})",
+    re.I,
+)
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+class RecordError(Exception):
+    pass
+
+
+def home_dir():
+    return pwd.getpwuid(os.getuid()).pw_dir
+
+
+def project_root():
+    here = os.path.abspath(__file__)
+    if os.path.islink(here):
+        raise RecordError("script path is a symlink")
+    return os.path.dirname(os.path.dirname(here))
+
+
+def _check_dir_fd(fd, require_private):
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise RecordError("unsafe directory (owner or type)")
+    if require_private and stat.S_IMODE(st.st_mode) != 0o700:
+        raise RecordError("unsafe directory permission")
+
+
+def open_dir_chain(base_fd, parts, create, private_from):
+    """Open (and optionally create) nested dirs without following symlinks.
+
+    Directories at index >= private_from must be 0700 and are created with 0700.
+    Returns an fd for the last directory. Closes intermediate fds.
+    """
+    fd = base_fd
+    for idx, part in enumerate(parts):
+        if part in ("", ".", "..") or "/" in part:
+            raise RecordError("invalid path component")
+        private = idx >= private_from
+        try:
+            nfd = os.open(part, DIR_FLAGS, dir_fd=fd)
+        except FileNotFoundError:
+            if not create:
+                raise RecordError("directory not found")
+            os.mkdir(part, 0o700 if private else 0o755, dir_fd=fd)
+            nfd = os.open(part, DIR_FLAGS, dir_fd=fd)
+            if private:
+                os.fchmod(nfd, 0o700)
+        except OSError:
+            raise RecordError("cannot open directory safely")
+        try:
+            _check_dir_fd(nfd, private)
+        except RecordError:
+            os.close(nfd)
+            raise
+        if fd != base_fd:
+            os.close(fd)
+        fd = nfd
+    return fd
+
+
+def issue_dir_fd(issue, create, home=None):
+    if not ISSUE_RE.match(issue):
+        raise RecordError("invalid issue number")
+    home = home or home_dir()
+    base_fd = os.open(home, DIR_FLAGS)
+    try:
+        _check_dir_fd(base_fd, False)
+        # .local and state may be 0755; smilecoach-verification and below must be 0700.
+        return open_dir_chain(base_fd, list(STATE_PARTS) + ["issue-" + issue], create, private_from=2)
+    finally:
+        os.close(base_fd)
+
+
+def write_new_file(dir_fd, name, data):
+    """Create name in dir_fd with 0600; never overwrite; partial writes never get the final name."""
+    partial = ".partial-%d-%s" % (os.getpid(), name)
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.link(partial, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+    except FileExistsError:
+        raise RecordError("record already exists (not overwritten)")
+    finally:
+        os.unlink(partial, dir_fd=dir_fd)
+    rfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(rfd)
+        got = b""
+        while True:
+            chunk = os.read(rfd, 65536)
+            if not chunk:
+                break
+            got += chunk
+    finally:
+        os.close(rfd)
+    if stat.S_IMODE(st.st_mode) != 0o600 or hashlib.sha256(got).hexdigest() != hashlib.sha256(data).hexdigest():
+        raise RecordError("verification after write failed")
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_source(src, allowed_root=None):
+    allowed_root = allowed_root or "/tmp/claude-%d" % os.getuid()
+    if not os.path.isabs(src):
+        raise RecordError("source must be an absolute path")
+    real = os.path.realpath(src)
+    if real != os.path.normpath(src) or not real.startswith(allowed_root.rstrip("/") + "/"):
+        raise RecordError("source is outside the allowed temporary folder or uses a symlink")
+    fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise RecordError("source must be a regular file owned by you")
+        if st.st_size > MAX_BYTES:
+            raise RecordError("source is too large")
+        data = b""
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > MAX_BYTES:
+                raise RecordError("source is too large")
+    finally:
+        os.close(fd)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RecordError("source must be UTF-8 text")
+    if "\0" in text:
+        raise RecordError("source must be text")
+    if SECRET_RE.search(text):
+        raise RecordError("source looks like it contains a secret value (not saved)")
+    return data
+
+
+def cmd_save(issue, name, src, home=None, allowed_root=None):
+    if not RECORD_RE.match(name):
+        raise RecordError("invalid record name")
+    data = read_source(src, allowed_root)
+    dfd = issue_dir_fd(issue, create=True, home=home)
+    try:
+        rfd = open_dir_chain(dfd, ["records"], True, private_from=0)
+        try:
+            digest = write_new_file(rfd, name, data)
+        finally:
+            os.close(rfd)
+    finally:
+        os.close(dfd)
+    return ["saved=issue-%s/records/%s" % (issue, name), "sha256=%s" % digest, "bytes=%d" % len(data)]
+
+
+def _git(root, args):
+    env = {"PATH": "/usr/bin:/bin", "HOME": home_dir(), "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    p = subprocess.run([GIT_BIN, "-c", "core.fsmonitor=false", "-C", root] + args, capture_output=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
+    if p.returncode != 0:
+        raise RecordError("git command failed")
+    return p.stdout
+
+
+def untracked_files(root):
+    out = _git(root, ["ls-files", "--others", "--exclude-standard", "-z"])
+    return sorted(p for p in out.decode("utf-8", "surrogateescape").split("\0") if p)
+
+
+def worktree_files(root):
+    top = os.path.join(root, WORKTREES_DIR)
+    files = []
+    if not os.path.isdir(top) or os.path.islink(top):
+        return files
+    for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
+        for f in filenames:
+            full = os.path.join(dirpath, f)
+            if os.path.isfile(full) and not os.path.islink(full):
+                files.append(os.path.relpath(full, root))
+    return sorted(files)
+
+
+def sha256_file(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    h = hashlib.sha256()
+    try:
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    finally:
+        os.close(fd)
+    return h.hexdigest()
+
+
+def hash_lines(root, paths):
+    return "".join("%s  %s\n" % (sha256_file(os.path.join(root, p)), p) for p in paths)
+
+
+def worktree_porcelain(root):
+    text = _git(root, ["worktree", "list", "--porcelain"]).decode("utf-8", "surrogateescape")
+    # Keep worktree paths and the HEAD of non-main worktrees; the current worktree HEAD/branch changes during work.
+    blocks, out = text.strip().split("\n\n"), []
+    for idx, block in enumerate(blocks):
+        for line in block.splitlines():
+            if line.startswith("worktree ") or (idx > 0 and (line.startswith("HEAD ") or line.startswith("branch "))):
+                out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def collect(root):
+    untracked = untracked_files(root)
+    protected = sorted(set(untracked) | set(worktree_files(root)))
+    ignored = [p for p in IGNORED_PROTECTED if os.path.isfile(os.path.join(root, p)) and not os.path.islink(os.path.join(root, p))]
+    return {
+        "protected.sha256": hash_lines(root, protected),
+        "ignored.sha256": hash_lines(root, ignored),
+        "untracked.txt": "".join(p + "\n" for p in untracked),
+        "worktree.txt": worktree_porcelain(root),
+    }, {"protected": len(protected), "ignored": len(ignored), "untracked": len(untracked)}
+
+
+def cmd_baseline(issue, name, root=None, home=None):
+    if not NAME_RE.match(name):
+        raise RecordError("invalid baseline name")
+    root = root or project_root()
+    files, counts = collect(root)
+    dfd = issue_dir_fd(issue, create=True, home=home)
+    try:
+        try:
+            os.mkdir("baseline-" + name, 0o700, dir_fd=dfd)
+        except FileExistsError:
+            raise RecordError("baseline already exists (not overwritten)")
+        bfd = open_dir_chain(dfd, ["baseline-" + name], False, private_from=0)
+        try:
+            manifest = ""
+            for fname in sorted(files):
+                data = files[fname].encode("utf-8", "surrogateescape")
+                manifest += "%s  %s\n" % (write_new_file(bfd, fname, data), fname)
+            write_new_file(bfd, "MANIFEST.sha256", manifest.encode("utf-8"))
+        finally:
+            os.close(bfd)
+    finally:
+        os.close(dfd)
+    return ["baseline=issue-%s/baseline-%s" % (issue, name)] + ["%s=%d" % kv for kv in sorted(counts.items())]
+
+
+def _read_in(dir_fd, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600:
+            raise RecordError("baseline file is not a private regular file")
+        data = b""
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            data += chunk
+        return data
+    finally:
+        os.close(fd)
+
+
+def cmd_verify(issue, name, root=None, home=None):
+    if not NAME_RE.match(name):
+        raise RecordError("invalid baseline name")
+    root = root or project_root()
+    dfd = issue_dir_fd(issue, create=False, home=home)
+    try:
+        bfd = open_dir_chain(dfd, ["baseline-" + name], False, private_from=0)
+        try:
+            manifest = _read_in(bfd, "MANIFEST.sha256").decode("utf-8")
+            saved = {}
+            for line in manifest.splitlines():
+                digest, fname = line.split("  ", 1)
+                data = _read_in(bfd, fname)
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise RecordError("baseline is damaged (manifest mismatch)")
+                saved[fname] = data.decode("utf-8", "surrogateescape")
+        finally:
+            os.close(bfd)
+    finally:
+        os.close(dfd)
+    expected = {"protected.sha256", "ignored.sha256", "untracked.txt", "worktree.txt"}
+    if set(saved) != expected:
+        raise RecordError("baseline is incomplete")
+    current, counts = collect(root)
+    failures = [k for k in sorted(expected) if saved[k] != current[k]]
+    lines = ["%s=%d" % kv for kv in sorted(counts.items())]
+    if failures:
+        raise RecordError("changed=" + ",".join(failures) + " " + " ".join(lines))
+    return lines
+
+
+def main(argv):
+    try:
+        if len(argv) == 5 and argv[1] == "save":
+            lines = cmd_save(argv[2], argv[3], argv[4])
+        elif len(argv) == 4 and argv[1] == "baseline":
+            lines = cmd_baseline(argv[2], argv[3])
+        elif len(argv) == 4 and argv[1] == "verify":
+            lines = cmd_verify(argv[2], argv[3])
+        else:
+            sys.stderr.write("usage: bin/claude-record save <issue> <name> <source> | baseline <issue> <name> | verify <issue> <name>\n")
+            return 64
+    except (RecordError, OSError, ValueError, subprocess.SubprocessError) as e:
+        msg = str(e) if isinstance(e, RecordError) else type(e).__name__
+        sys.stdout.write("command=%s result=FAIL %s\n" % (argv[1], msg))
+        return 1
+    sys.stdout.write("command=%s %s result=PASS\n" % (argv[1], " ".join(lines)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
