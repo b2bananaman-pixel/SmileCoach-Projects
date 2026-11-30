@@ -326,7 +326,7 @@
 - 権限の規則で、git add .・-A・--all、末尾に/があるディレクトリの指定、機密ファイル・バックアップの指定を拒否するが、末尾に/のないディレクトリの指定（例：git add app）やシェルのglob（例：git add *）は規則では見分けられない。
 - そのため、ステージングは必ずファイルを1つずつ明示して行い、ステージング後にgit diff --cached --name-onlyとgit diff --cached --statで、対象のファイルだけが含まれていることを確認する。想定外のファイルが含まれていたら停止する。
 ### 権限規則の限界と標準の書き方
-- RuboCopの品質確認はオプションなしの `bin/rubocop` で行う（allow）。ファイル指定や自動修正（-a・-A・-x など）・設定の生成を伴う実行はaskとし、自動修正は承認範囲で必要な場合だけ行う。
+- RuboCopの品質確認は、Docker上の標準コマンド `docker compose -f docker-compose.yml run --rm -e GROQ_API_KEY= web bin/rubocop` で行う（allow）。ホストにはRubyがないため、ホスト上の `bin/rubocop` は実行できない（終了コード127）。ファイル指定や自動修正（-a・-A・-x など）・設定の生成を伴う実行はaskとし、自動修正は承認範囲で必要な場合だけ行う。
 - 強制Push・ブランチの強制削除・git reset --hard・ボリュームの削除などの恒久的な禁止事項は、オプションの書き方（短いオプションのまとめ書き・位置・略記）や bash -c・git -C などで規則をすり抜ける場合があるため、規則の判定にかかわらず実行しない。
 - ghのコマンドは、`gh pr view -R b2bananaman-pixel/SmileCoach-Projects <番号>`・`gh issue view -R b2bananaman-pixel/smile_coach <番号>` のように、-R を操作名の直後に書く（allowの規則と一致する標準の書き方）。
 ### 安全なコマンドの実行の仕方（b2bananaman-pixel/smile_coach#94）
@@ -342,7 +342,13 @@
 - `bin/claude-check`：引数は `main-protection`（mainのブランチ保護をGETで取得し決まった項目だけ表示）・`production-up`（本番の/upにGETを1回、リダイレクトしない、本文を表示しない）・`git-remote`（originのURLが想定どおりかを真偽値で表示）のどれか1つだけ。対象は固定で、プロキシ・GH_REPO・GH_HOSTなどの環境変数を使わない。
 - `bin/claude-record`：`save`（自分の一時フォルダ内の決まった拡張子のテキストを、`~/.local/state/smilecoach-verification/issue-<番号>/records/` に新規保存）・`baseline`・`verify`（保護対象のSHA-256の基準の作成と照合）。フォルダ700・ファイル600、上書き・削除なし、シンボリックリンクをたどらない、秘密の値に見える内容は保存しない。
 - テスト：`python3 -I -B -m unittest discover -s test/claude`（ダミーの入力・一時的なリポジトリ・ローカルのダミーサーバーだけを使う）。CIではlintジョブで実行する。
-- 登録（PR 2で実施予定）：origin/mainのフックを `python3 -I -c` で実行し、取得できない・空・異常終了のときは終了コード2にする。あわせて `timeout` と `onFailure: "block"` を設定する。公式の仕様では、onFailure（v2.1.295以降）を指定しないと、時間切れ・0と2以外の終了コード・起動の失敗でもツールの実行は続く。実際の動作は登録後に確認して記録する。
+- 登録（PR 2）：`.claude/settings.json` の `hooks.PreToolUse`（matcher `Bash`）に、origin/mainのフックを `python3 -I -c` で実行するコマンド（`test/claude/helpers.py` の `HOOK_COMMAND` と同じ文字列）を登録し、取得できない・空・異常終了のときは終了コード2にする。`timeout` は10秒、`onFailure` は `"block"`、フック内部の時間制限は5秒。公式の仕様では、onFailure（v2.1.295以降）を指定しないと、時間切れ・0と2以外の終了コード・起動の失敗でもツールの実行は続く。
+- 未確認（案B）：時間切れ・onFailureの実環境での動作は検証していない。フックが読み込まれないとき・disableAllHooksのときは、設定のask・denyだけが残る。
+- 専用スクリプトのallow（完全一致）：`bin/claude-check main-protection`・`bin/claude-check production-up`・`bin/claude-check git-remote`、`bin/claude-record save *`・`baseline *`・`verify *`（引数はスクリプト内で検証）、`python3 -I -B -m unittest discover -s test/claude`。`gh api`・`curl`・`chmod`・`rm`・`gh issue comment` はaskを維持する。リモートの確認は `git remote` ではなく `bin/claude-check git-remote` で行う（`git config`・`git remote` はask）。
+- 保護対象の照合：今後は `bin/claude-record baseline`・`verify` を使う。Issue #94の実装前の基準（baseline_pre_impl_20261129）は形式が異なり（ディレクトリ名・MANIFESTの対象・未追跡一覧の取り方）`bin/claude-record verify` と互換性がないため、Issue #94の間は従来の `bash /home/mayumi/.local/state/smilecoach-verification/issue-94/verify.sh` で照合する（allowには追加しない）。
+- 権限規則の静的検証（`test/claude/test_settings.py`）は代表ケースを独自の照合で確かめるもので、Claude Code本体の照合動作を保証しない。Issue #92の142ケースの検証スクリプトは保存されておらず、すべては再検証していない。
+- 規則で表せないもの：コロン付きrefspecは、許可した接頭辞（feature/・fix/・docs/・chore/）とrefs/への書き込みだけをaskにしている（`Bash(git push *:*)` は旧形式の `:*` と解釈されるため使わない）。接頭辞のない新しいブランチへのコロン付きPushと、Bashによる保護対象の書き換えの一部は、フックだけで確認する。
+- 将来の改善候補：承認済みIssueへの定型的な進捗・完了報告の自動化（今は `gh issue comment` をaskのまま維持）。
 - フックの不具合で正常な操作が止まった場合、Claude Codeはフックを無効にせず、作業を止めてPOに報告する。復旧はPOの個別承認のもとで最小限に行い、復旧後はフックを有効に戻して新しいセッションで確認する。
 - 限界：フックと権限規則はどちらもコマンド文字列の照合で、完全な防御ではない。disableAllHooks・フックが読み込まれないときはフックの保護がなくなる（設定のask・denyは残る）。origin/mainを基準にする確認は、ローカルの参照の書き換え（git update-refなど。確認の対象）までは防げない。専用スクリプトの一致の確認から実行までの間の書き換えは防げないため、Edit・Bashによる書き換えは確認の対象にする。
 ### ローカルDBマイグレーション
