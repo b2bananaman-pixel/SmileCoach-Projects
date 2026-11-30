@@ -244,6 +244,23 @@
   - 残存リスク：/permissionsは表示範囲と件数の確認で、全242件の実際の動作は未確認（動作確認は3件）。権限規則はコマンド文字列の照合で、コロンrefspec・短いオプションのまとめ書き・bash -c・git -Cなどのラッパーは規則だけでは防げない。mainのブランチ保護は作業ブランチの削除・強制Pushを防がない。正規表現による機密情報の検査は完全な検出を保証しない。テスト時の外部通信の防止はプロキシとstubによるもので、完全なネットワークの隔離ではない
   - 未確認：本番のdb:prepareの実行結果は直接確認していない。本番DBの完全な不変性は証明していない（マイグレーションはない）
   - 注記：外部のjqコマンドはこの環境にない（gh --jqかPythonを使う）。gh pr editは旧Projectsの廃止によるGraphQLエラーで失敗するため、PR #139の本文の更新はREST API（gh api -X PATCH）で行った。複雑なコマンドは権限判定で「Parser skipped input」の警告が出るため、処理をスクリプトに分け、内容とbash -nを確認してから実行した
+- b2bananaman-pixel/smile_coach#94 Claude Codeの権限設定・安全性フックの改善による技術的な承認要求の削減（記録作成時点ではOPEN、受け入れ条件10項目のうち7項目達成・2項目（6・8）はPO判断による受け入れ・1項目（10）未達成。完了処理・ブランチの整理・Issueのクローズは、この記録のPRのマージ後に個別の承認を得て実施予定）
+  - 目的：#92の導入後も安全な読み取り・検証で技術的な承認要求（権限の確認画面）が多く発生したため、安全な定型作業の技術的な承認を原則0回にする。安全性は下げず、重要な操作の個別承認と恒久的な禁止事項は維持する
+  - PR：b2bananaman-pixel/SmileCoach-Projects#143（安全性フック・専用スクリプト・テスト、マージコミット bf66955624e25bd244b790cc0681212e7527241b）、b2bananaman-pixel/SmileCoach-Projects#144（フックの登録・権限規則の整理、マージコミット 579640ba660264b8dfa11182825a17458a87d9af）。いずれも--match-head-commitによる通常のマージ（--adminは使用していない）
+  - 実装（PR #143）：.claude/hooks/guard_bash.py（BashのPreToolUseフック。askか停止（終了コード2）だけを返し、allowは返さない）、bin/claude-check（main-protection・production-up・git-remote）、bin/claude-record（save・baseline・verify）、test/claude（回帰テスト66件）、CIのlintジョブへのテストの追加、CLAUDE.md 11章
+  - 実装（PR #144）：.claude/settings.json（allow 53→60、ask 80→158、deny 109→113。既存の規則は順序・内容とも変更なし）、フックの登録（origin/mainのguard_bash.pyをpython3 -I -cで実行、timeout 10、onFailure block、フック内部の時間制限5秒）、test/claude/test_settings.py（代表ケース89件）、CLAUDE.md 11章。gh api・curl・chmod・rm・gh issue commentはaskを維持
+  - テスト：Python（test/claude）70件OK、Rails 762 runs、6212 assertions、0 failures、0 errors、0 skips
+  - RuboCop：151ファイル・違反0件、Brakeman：警告0件（EOLRuby・EOLRailsは除外）、importmap audit：脆弱性なし、Zeitwerk：正常。PR #144のCI（run 46426681823）・main CI（run 46317103467・46427782920、lint・scan_js・scan_ruby・test）全4ジョブ成功
+  - 本番：POがRenderでbf66955・579640bのDeploy succeeded / Liveと/up・/の200を確認（アプリ・DB・本番設定の変更なし）
+  - 改善後の測定（2026-11-30、新しいauto modeのセッション）：POが/permissions（Allow 60・Ask 158・Deny 113、構文警告なし）と/hooks（1 hook on 1 event）を確認。正式な測定9項目（1 gh issue view、2 gh pr checks、3 gh run view、4 bin/claude-check main-protection、5 verify.sh、9a Pythonテスト、9b Docker上のRuboCop、10 bin/claude-check production-up、追加 bin/claude-check git-remote）の確認画面は0回
+  - 改善前との比較：改善前に確認画面の回数が共有されたのは測定4（gh api）と測定10（curl /up）の各1回だけ。どちらも同じ目的の作業を専用スクリプトに置き換え、1回から0回になった（コマンドが異なるため削減率の計算には含めない）。その他の改善前の値は記録がなく0回とは扱わない。80%削減は判定不能で、達成とはしない
+  - 正式な測定以外の確認画面：測定前のgh api 1回（承認）、安全性検証のgit config --get core.editor 2回（1回目はPOの選択が未確定のまま実行された。再検証ではPOがNoを選択し、ツールの実行が拒否されて実行されなかった）。askの確認画面でNoを選ぶと実行されないことを確認した
+  - 測定6〜8（6 bin/claude-record saveによる検証記録の保存、7 git push -u origin 作業ブランチ、8 git commit -m -m）：この記録のPRの作業の中で測定する。結果はPRの報告・引き継ぎ資料・完了コメントに記録する
+  - 受け入れ条件：1〜5・7・9は達成。6はPO判断による制約付きの受け入れ（代表ケース89件、Pythonテスト70件、既存のdeny 109件の維持、CI成功。PR #143では#92の142ケースで同じ結果だったが、検証スクリプトが保存されておらず、PR #144の後は142ケースを再検証していない）。8はPO判断による受け入れ（80%削減は判定不能）。10は完了処理が未了
+  - 保護対象：実装前の基準（保護対象3190件、ignore対象3件、未追跡19件、worktree 2件）と、PR #143・#144のマージ後と改善後の測定の前後に、bash /home/mayumi/.local/state/smilecoach-verification/issue-94/verify.shで照合しPASS
+  - 未確認：時間切れ・onFailureの実環境での動作（案B）、停止対象のフック判定の実環境での動作（ダミーの入力と一時的なリポジトリのテストだけ）、改善後の重要な操作（PRマージ）の確認画面の実測
+  - 残存リスク：規則とフックはどちらもコマンド文字列の照合で、完全な防御ではない。disableAllHooks・フックが読み込まれないときは設定のask・denyだけが残る。auto modeの判定は毎回同じとは限らない。ローカルのorigin/mainの参照の書き換えと、専用スクリプトの確認から実行までの間の書き換えは完全には防げない。標準の書き方から外れたコマンドでは確認画面が出る
+  - 注記：既存の基準記録はbin/claude-record verifyと互換性がないため、Issue #94の間はverify.shで照合した。新しい形式の基準は次のIssueから使う
 ## 10. 完了報告
 - 変更したファイルと変更内容を報告する。
 - 実行したテストコマンドと結果を報告する。
